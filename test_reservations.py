@@ -1,339 +1,381 @@
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from __future__ import annotations
+
+import base64
 from datetime import date, datetime, timedelta
+import hmac
+import json
 from pathlib import Path
-import sqlite3
 import unittest
 from uuid import uuid4
 
-from reservations import parse_reservation, ReservationBook, SplitOffer, TAIPEI_TIME
+from fastapi.testclient import TestClient
+
+from bot import create_app
+from line_booking_menu import BookingMenu, handle_booking_text
+from reservations import (
+    NotificationEvent,
+    parse_reservation,
+    PromptReply,
+    ReservationBook,
+    SplitOffer,
+    TAIPEI_TIME,
+    TEST_PERSONAS,
+)
 
 
-class ReservationTests(unittest.TestCase):
+def _reply_text(reply: str | PromptReply | BookingMenu | SplitOffer) -> str:
+    if isinstance(reply, (PromptReply, BookingMenu, SplitOffer)):
+        return reply.text
+    return reply
+
+
+class ExtendedLineBookingTests(unittest.TestCase):
+    """End-to-end and unit tests strictly following https://sglin7222.github.io/line_booking.html."""
+
     def setUp(self):
-        self.now = datetime(2026, 11, 27, 10, tzinfo=TAIPEI_TIME)
-        self.path = Path(__file__).resolve().parent / ".runtime" / f"restaurant-test-{uuid4().hex}.sqlite3"
+        self.base_now = datetime(2026, 12, 4, 10, 0, tzinfo=TAIPEI_TIME)
+        self.path = Path(__file__).resolve().parent / ".runtime" / f"extended-test-{uuid4().hex}.sqlite3"
         self.addCleanup(self.path.unlink, missing_ok=True)
-        self.book = ReservationBook(self.path)
+        self.pushed_events: list[NotificationEvent] = []
+        self.book = ReservationBook(self.path, push_callback=self.pushed_events.append)
+        self.line_user = "U_TEST_SINGLE_LINE_ACCOUNT"
 
-    def reserve(self, key, hour, people, *, day="2026-11-28"):
-        return self.book.reply(key, f"event-{key}", f"{day} {hour} {people} 0912345678", now=self.now)
-
-    def test_required_fields_and_contact(self):
-        accepted = parse_reservation("人數：２ 人，日期：２０２６-１１-２８，時間：１２：００，電話：0912-345-678")
-        self.assertEqual((accepted.people, accepted.contact), (2, "0912345678"))
-        self.assertEqual(parse_reservation("2026-11-28 12:00  2   a@EXAMPLE.COM").contact, "a@example.com")
-
-        invalid_messages = (
-            ("日期:2026-11-28 時間:12:00 人數:2", "還缺少聯絡方式"),
-            ("2026-02-30 12:00 2 0912345678", "日期不存在"),
-            ("2026-11-28 27:00 2 0912345678", "24 小時制"),
-            ("2026-11-28 12:00 0 0912345678", "大於 0"),
-            ("2026-11-28 12:00 2 invalid@example", "電話或電子郵件"),
+    def send(self, text: str, *, user_id: str | None = None, now: datetime | None = None) -> str:
+        uid = user_id or self.line_user
+        result = handle_booking_text(
+            self.book,
+            uid,
+            f"evt-{uuid4().hex}",
+            text,
+            sent_on=(now or self.book.current_time()).date(),
         )
-        for message, expected in invalid_messages:
-            with self.subTest(message=message):
-                reply = self.book.reply("customer", "invalid", message, now=self.now)
-                self.assertIn(expected, reply)
-                self.assertIn("請在同一則訊息填齊", reply)
-        with closing(sqlite3.connect(self.path)) as database:
-            self.assertEqual(database.execute("SELECT COUNT(*) FROM reservations").fetchone()[0], 0)
+        return _reply_text(result)
 
-    def test_hours_party_size_and_duration(self):
-        for i, time in enumerate(("11:29", "13:01", "14:30", "16:59", "18:31", "20:00")):
-            with self.subTest(time=time):
-                self.assertIn("營業時間", self.reserve(f"invalid-{i}", time, 2))
-        for i, time in enumerate(("11:30", "13:00", "17:00", "18:30")):
-            with self.subTest(time=time):
-                self.assertIn("訂位成功", self.reserve(f"valid-{i}", time, 2))
-        self.assertIn("時間已過", self.reserve("past", "12:00", 2, day="2026-11-26"))
-        self.assertIn("最多 36 位", self.reserve("large", "12:00", 37))
-        self.book = ReservationBook(self.path, duration_minutes=60)
-        self.assertIn("訂位成功", self.reserve("shorter", "19:00", 2))
+    def test_strict_persona_table_and_parsing(self):
+        self.assertEqual(len(TEST_PERSONAS), 9)
+        self.assertEqual(TEST_PERSONAS["P01"], ("測試01", "0900-000-001"))
+        self.assertEqual(TEST_PERSONAS["P09"], ("測試09", "0900-000-009"))
 
-    def test_spoken_dates_and_year_boundary(self):
-        today = date(2026, 12, 31)
-        for spoken, expected in (("今天", today), ("明天", date(2027, 1, 1)), ("後天", date(2027, 1, 2))):
-            with self.subTest(spoken=spoken):
-                request = parse_reservation(f"日期：{spoken} 時間：18:00 人數：2 聯絡方式：guest@example.com", today=today)
-                self.assertEqual(request.start.date(), expected)
+        for msg, expected_date, expected_time, people, name, phone in (
+            ("訂位 12/24 18:00 2人 測試01 0900-000-001", date(2026, 12, 24), (18, 0), 2, "測試01", "0900000001"),
+            ("訂位 2026/12/24 18:00 3人 測試02 0900-000-002", date(2026, 12, 24), (18, 0), 3, "測試02", "0900000002"),
+            ("訂位 2026-12-24 18:30 4人 測試01 0900-000-001", date(2026, 12, 24), (18, 30), 4, "測試01", "0900000001"),
+            ("P08 訂 12/24 18:00，2 人", date(2026, 12, 24), (18, 0), 2, "測試08", "0900000008"),
+            ("日期：12/24 時間：12:00 人數：2 姓名：測試01 電話：0900-000-001", date(2026, 12, 24), (12, 0), 2, "測試01", "0900000001"),
+        ):
+            with self.subTest(msg=msg):
+                req = parse_reservation(msg, today=self.base_now.date())
+                self.assertEqual(req.start.date(), expected_date)
+                self.assertEqual((req.start.hour, req.start.minute), expected_time)
+                self.assertEqual((req.people, req.name, req.contact), (people, name, phone))
 
-        reply = self.book.reply("guest", "relative", "明天 18:00 2 guest@example.com", now=self.now)
-        self.assertIn("日期 2026-11-28", reply)
-        closed = self.book.reply("guest", "closed", "後天 15:00 2 guest@example.com", now=self.now)
-        self.assertIn("營業時間", closed)
-        missing = self.book.reply("guest", "missing", "日期：明天 時間：18:00 人數：2", now=self.now)
-        self.assertIn("還缺少聯絡方式", missing)
+    def test_full_assignment_script_t01_to_t19_and_bonus_b1_b2(self):
+        """Run T01 through T19 + Bonus T14/B1/B2 in exact assignment order."""
+        # Start from simulated pre-test date 2026-12-04 10:00 (clean empty system)
+        self.book.set_simulated_time(self.base_now)
+        self.pushed_events.clear()
 
-    def test_delayed_message_keeps_date_and_group_choices(self):
-        after_midnight = datetime(2027, 1, 1, 0, 1, tzinfo=TAIPEI_TIME)
-        offer = self.book.reply(
-            "guest", "late-message", "明天 18:00 8 guest@example.com",
-            sent_on=date(2026, 12, 31), now=after_midnight,
+        # T01: P01 訂 12/24 18:00，2 人 -> 成立，配 2 人桌
+        t01 = self.send("訂位 12/24 18:00 2人 測試01 0900-000-001")
+        self.assertIn("訂位成功", t01)
+        self.assertIn("R0001", t01)
+        self.assertIn("2 人桌", t01)
+        self.assertIn("測試01（P01）", t01)
+
+        # T02: P02 訂 12/24 18:00，3 人 -> 成立，配 4 人桌
+        t02 = self.send("訂位 12/24 18:00 3人 測試02 0900-000-002")
+        self.assertIn("訂位成功", t02)
+        self.assertIn("R0002", t02)
+        self.assertIn("4 人桌", t02)
+
+        # T03: P02 訂 12/24 15:00，2 人 -> 拒絕並說明營業時間
+        t03 = self.send("訂位 12/24 15:00 2人 測試02 0900-000-002")
+        self.assertIn("營業時間", t03)
+        self.assertIn("11:30–14:30", t03)
+        self.assertIn("17:00–20:00", t03)
+
+        # T04: P03～P07 各訂 12/24 18:00，2 人（後台補登）-> 18:00 的 2 人桌 6/6
+        seed_result = self.book.seed_t04_fill()
+        self.assertEqual(len(seed_result["created"]), 5)
+        ov_t04 = self.book.dashboard_overview(date(2026, 12, 24))
+        slot_18 = next(s for s in ov_t04["slot_summary"] if s["time"] == "18:00")
+        self.assertEqual((slot_18["small_used"], slot_18["small_total"]), (6, 6))
+        self.assertEqual((slot_18["large_used"], slot_18["large_total"]), (1, 6))
+
+        # T05: P08 訂 12/24 18:00，2 人 -> 客滿詢問候補 -> 回覆「候補」-> W001 第 1 位
+        t05_ask = self.send("訂位 12/24 18:00 2人 測試08 0900-000-008")
+        self.assertIn("2 人桌已客滿", t05_ask)
+        self.assertIn("候補", t05_ask)
+        t05_confirm = self.send("候補")
+        self.assertIn("W001", t05_confirm)
+        self.assertIn("第 1 位", t05_confirm)
+
+        # T06: P09 訂 12/24 18:00，2 人 -> 客滿詢問候補 -> 回覆「候補」-> W002 第 2 位
+        t06_ask = self.send("訂位 12/24 18:00 2人 測試09 0900-000-009")
+        self.assertIn("2 人桌已客滿", t06_ask)
+        t06_confirm = self.send("候補")
+        self.assertIn("W002", t06_confirm)
+        self.assertIn("第 2 位", t06_confirm)
+
+        # T07: 查詢 P09 的候補編號 W002 -> 顯示第 2 位
+        t07 = self.send("查詢 W002")
+        self.assertIn("W002", t07)
+        self.assertIn("第 2 位", t07)
+
+        # T08: 查詢 P03 的訂位編號（X = R0003）-> 顯示 P03 的訂位內容
+        t08 = self.send("查詢 R0003")
+        self.assertIn("R0003", t08)
+        self.assertIn("測試03（P03）", t08)
+        self.assertIn("0900-000-003", t08)
+
+        # T09: 查詢 0900-000-001 -> 列出 P01 的訂位
+        t09 = self.send("查詢 0900-000-001")
+        self.assertIn("R0001", t09)
+        self.assertIn("測試01（P01）", t09)
+
+        # T10: 查詢 R9999 -> 提示查無此訂位，不出錯
+        t10 = self.send("查詢 R9999")
+        self.assertIn("查無訂位編號 R9999", t10)
+
+        # T11: P01 訂 12/24 18:30，4 人 -> 提出重複訂位疑問，回覆「取消」-> 不成立、4 人桌不變
+        t11_ask = self.send("訂位 12/24 18:30 4人 測試01 0900-000-001")
+        self.assertIn("R0001", t11_ask)
+        self.assertIn("重疊", t11_ask)
+        self.assertIn("確認", t11_ask)
+        # While pending, table count MUST NOT increase!
+        ov_pending = self.book.dashboard_overview(date(2026, 12, 24))
+        slot_18_pending = next(s for s in ov_pending["slot_summary"] if s["time"] == "18:00")
+        self.assertEqual(slot_18_pending["large_used"], 1)
+
+        t11_cancel = self.send("取消")
+        self.assertIn("不受影響", t11_cancel)
+        ov_after_t11 = self.book.dashboard_overview(date(2026, 12, 24))
+        self.assertEqual(len(ov_after_t11["reservations"]), 7)  # P01..P07 only
+
+        # T12: 同 T11，這次回覆「確認」-> 成立第二筆訂位（R0008，18:30，4 人桌）
+        t12_ask = self.send("訂位 12/24 18:30 4人 測試01 0900-000-001")
+        self.assertIn("重疊", t12_ask)
+        t12_confirm = self.send("確認")
+        self.assertIn("訂位成功", t12_confirm)
+        self.assertIn("R0008", t12_confirm)
+        self.assertIn("18:30", t12_confirm)
+        self.assertIn("4 人桌", t12_confirm)
+
+        # T13: P01 訂 12/24 12:00，2 人 -> 不重疊，直接成立（R0009）不提問
+        t13 = self.send("訂位 12/24 12:00 2人 測試01 0900-000-001")
+        self.assertIn("訂位成功", t13)
+        self.assertIn("R0009", t13)
+        self.assertNotIn("重疊", t13)
+
+        # T14 (加分版): 取消 X (R0003) -> P08 (W001) 收到 10 分鐘保留通知 -> 回覆「確認」-> 成立訂位 R0010
+        self.pushed_events.clear()
+        t14_cancel = self.send("取消 R0003")
+        self.assertIn("R0003", t14_cancel)
+        self.assertIn("W001", t14_cancel)
+        self.assertEqual(len(self.pushed_events), 1)
+        self.assertEqual(self.pushed_events[0].kind, "hold_offer")
+        self.assertEqual(self.pushed_events[0].reference, "W001")
+        self.assertIn("10 分鐘內", self.pushed_events[0].message)
+
+        t14_confirm = self.send("確認")
+        self.assertIn("候補遞補確認成功", t14_confirm)
+        self.assertIn("R0010", t14_confirm)
+        self.assertIn("測試08（P08）", t14_confirm)
+
+        # T15: 查詢 P09 (W002) -> 變成「第 1 位」；網頁 18:00 2 人桌仍是 6/6
+        t15 = self.send("查詢 W002")
+        self.assertIn("第 1 位", t15)
+        ov_t15 = self.book.dashboard_overview(date(2026, 12, 24))
+        slot_18_t15 = next(s for s in ov_t15["slot_summary"] if s["time"] == "18:00")
+        self.assertEqual((slot_18_t15["small_used"], slot_18_t15["small_total"]), (6, 6))
+
+        # T16: 模擬時間設為 12/24 11:00 -> 只發 T13（R0009, 12:00）的提醒，18:00 不發
+        self.pushed_events.clear()
+        t16 = self.send("設定時間 2026-12-24 11:00")
+        self.assertIn("2026-12-24 11:00", t16)
+        self.assertIn("R0009", t16)
+        self.assertEqual([ev.reference for ev in self.pushed_events], ["R0009"])
+
+        # T17: 模擬時間設為 12/24 17:00 -> 18:00 的各筆（含 P08 的 R0010）發提醒；R0003 (X) 不發；P09 候補不發
+        self.pushed_events.clear()
+        t17 = self.send("設定時間 2026-12-24 17:00")
+        self.assertIn("2026-12-24 17:00", t17)
+        self.assertNotIn("R0003", t17)
+        self.assertNotIn("W002", t17)
+        self.assertNotIn("測試09", t17)
+        self.assertIn("R0001", t17)
+        self.assertIn("R0002", t17)
+        self.assertIn("R0004", t17)
+        self.assertIn("R0010", t17)
+        # LINE-booked 18:00 bookings (R0001 P01, R0002 P02, R0010 P08) received LINE push!
+        self.assertEqual({ev.reference for ev in self.pushed_events}, {"R0001", "R0002", "R0010"})
+        # R0008 (18:30) must NOT fire yet!
+        self.assertNotIn("R0008", t17)
+
+        # T18: 模擬時間設為 12/24 17:30 -> 這時才發 T12（R0008, 18:30）的提醒
+        self.pushed_events.clear()
+        t18 = self.send("設定時間 2026-12-24 17:30")
+        self.assertIn("R0008", t18)
+        self.assertEqual([ev.reference for ev in self.pushed_events], ["R0008"])
+
+        # T19: 網頁切到 12/24（顯示所有訂位、桌位使用與候補名單），切到 12/25（空）
+        ov_1224 = self.book.dashboard_overview(date(2026, 12, 24))
+        self.assertEqual(len(ov_1224["reservations"]), 9)  # R0001,2,4,5,6,7,8,9,10 (R0003 cancelled)
+        self.assertEqual(len(ov_1224["waitlists"]), 1)
+        self.assertEqual(ov_1224["waitlists"][0]["waitlist_id"], "W002")
+        self.assertEqual(ov_1224["waitlists"][0]["position"], 1)
+
+        ov_1225 = self.book.dashboard_overview(date(2026, 12, 25))
+        self.assertEqual(ov_1225["reservations"], [])
+        self.assertEqual(ov_1225["waitlists"], [])
+        self.assertEqual(ov_1225["slot_summary"], [])
+
+        # B1 (模擬時間 12/24 17:30): 取消 P04 (R0004) -> P09 (W002) 收到保留通知；網頁顯示保留給 P09；其他人訂不到
+        self.pushed_events.clear()
+        b1_cancel = self.send("取消 R0004")
+        self.assertIn("R0004", b1_cancel)
+        self.assertIn("W002", b1_cancel)
+        self.assertEqual(len(self.pushed_events), 1)
+        self.assertEqual(self.pushed_events[0].kind, "hold_offer")
+        self.assertEqual(self.pushed_events[0].reference, "W002")
+        self.assertIn("17:40", self.pushed_events[0].message)
+
+        ov_b1 = self.book.dashboard_overview(date(2026, 12, 24))
+        self.assertEqual(len(ov_b1["active_holds"]), 1)
+        self.assertEqual(ov_b1["active_holds"][0]["persona"], "P09")
+        slot_18_b1 = next(s for s in ov_b1["slot_summary"] if s["time"] == "18:00")
+        self.assertEqual((slot_18_b1["small_used"], slot_18_b1["small_confirmed"], slot_18_b1["small_held"]), (6, 5, 1))
+        held_chips = [t for t in slot_18_b1["tables"] if t["state"] == "held"]
+        self.assertEqual(len(held_chips), 1)
+        self.assertIn("保留給 測試09（P09）", held_chips[0]["label"])
+
+        # Confirm another customer CANNOT steal the held table!
+        b1_blocked = self.send("訂位 12/24 18:00 2人 測試03 0900-000-003")
+        self.assertIn("2 人桌已客滿", b1_blocked)
+        self.assertIn("保留中", b1_blocked)
+        self.send("取消")  # Decline waitlist so queue stays empty for B2
+
+        # B2: 模擬時間設為 17:41，P09 不回覆 -> P09 收到逾時通知；候補已空，桌位釋出 -> 2 人桌變 5/6
+        self.pushed_events.clear()
+        b2 = self.send("設定時間 2026-12-24 17:41")
+        self.assertIn("保留逾時", b2)
+        self.assertIn("W002", b2)
+        self.assertEqual(len(self.pushed_events), 1)
+        self.assertEqual(self.pushed_events[0].kind, "hold_timeout")
+        self.assertEqual(self.pushed_events[0].reference, "W002")
+
+        ov_b2 = self.book.dashboard_overview(date(2026, 12, 24))
+        self.assertEqual(ov_b2["active_holds"], [])
+        self.assertEqual(ov_b2["waitlists"], [])
+        slot_18_b2 = next(s for s in ov_b2["slot_summary"] if s["time"] == "18:00")
+        self.assertEqual((slot_18_b2["small_used"], slot_18_b2["small_total"]), (5, 6))
+
+    def test_restart_rebuilds_queue_heaps_and_hash_tables_from_sqlite(self):
+        self.book.set_simulated_time(self.base_now)
+        # Fill 6 two-person tables at 18:00
+        for idx in range(1, 7):
+            code = f"P0{idx}"
+            name, phone = TEST_PERSONAS[code]
+            self.send(f"訂位 12/24 18:00 2人 {name} {phone}")
+        # Queue P08 (W001) and P09 (W002)
+        self.send("訂位 12/24 18:00 2人 測試08 0900-000-008")
+        self.send("候補")
+        self.send("訂位 12/24 18:00 2人 測試09 0900-000-009")
+        self.send("候補")
+        # Cancel R0001 -> W001 gets hold (10:00 -> 10:10), W002 stays #1 in queue
+        self.send("取消 R0001")
+
+        # Simulate full server restart by instantiating a brand new ReservationBook on the same SQLite file!
+        restarted_pushes: list[NotificationEvent] = []
+        restarted = ReservationBook(self.path, push_callback=restarted_pushes.append)
+
+        self.assertTrue(restarted.is_simulated_time)
+        self.assertIn("R0002", restarted.query("R0002"))
+        self.assertIn("R0002", restarted.query("0900-000-002"))
+        self.assertIn("第 1 位", restarted.query("W002"))
+        self.assertIn("W001", restarted.index.active_holds_by_wid)
+
+        # Advance time past W001's 10-minute expiry -> W001 expires AND cascades hold to W002!
+        res = restarted.set_simulated_time(self.base_now + timedelta(minutes=11))
+        kinds = [e["kind"] for e in res["triggered_events"]]
+        self.assertEqual(kinds, ["hold_timeout", "hold_offer"])
+        self.assertIn("W002", restarted.index.active_holds_by_wid)
+
+        # Decline W002 -> table released
+        decline_msg = restarted.decline_waitlist_hold(waitlist_id="W002")
+        self.assertIn("桌位已釋出", decline_msg)
+        ov = restarted.dashboard_overview(date(2026, 12, 24))
+        slot_18 = next(s for s in ov["slot_summary"] if s["time"] == "18:00")
+        self.assertEqual(slot_18["small_used"], 5)
+
+    def test_duplicate_detection_against_existing_waitlist_and_separate_table_queues(self):
+        self.book.set_simulated_time(self.base_now)
+        # Fill all 6 two-person tables at 18:00
+        for idx in range(1, 7):
+            name, phone = TEST_PERSONAS[f"P0{idx}"]
+            self.send(f"訂位 12/24 18:00 2人 {name} {phone}")
+        # P08 joins 2-person waitlist
+        self.send("訂位 12/24 18:00 2人 測試08 0900-000-008")
+        self.assertIn("W001", self.send("候補"))
+
+        # Feature ④: Same phone (P08) tries booking overlapping slot while waitlisted -> must ask!
+        dup_wl = self.send("訂位 12/24 18:30 4人 測試08 0900-000-008")
+        self.assertIn("W001", dup_wl)
+        self.assertIn("重疊", dup_wl)
+        self.assertIn("不受影響", self.send("取消"))
+
+        # Separate 4-person queue check: fill all 6 four-person tables -> 4-person waitlist is independent of 2-person queue!
+        for idx in range(1, 7):
+            self.book.add_manual(f"large-{idx}", date(2026, 12, 24), "18:00", 4, f"0911-000-00{idx}", name=f"大桌{idx}")
+        self.assertIn("4 人桌已客滿", self.send("訂位 12/24 18:00 4人 測試09 0900-000-009"))
+        wl4 = self.send("候補")
+        self.assertIn("第 1 位", wl4)  # Independent 4-person queue starts at #1 even though 2-person queue has W001!
+
+    def test_dashboard_http_api_and_webhook_signature(self):
+        secret = "test-channel-secret"
+        app = create_app(
+            secret,
+            "",
+            reservation_path=self.path,
+            push_enabled=False,
+            enable_background_ticker=False,
         )
-        self.assertIsInstance(offer, SplitOffer)
-        self.assertIn("2027-01-01 18:00", offer.text)
-        confirmation = self.book.choose_split("guest", offer.offer_id, (4, 4), now=after_midnight)
-        self.assertIn("日期 2027-01-01", confirmation)
-        self.assertIn("拆桌 4＋4", confirmation)
+        with TestClient(app) as client:
+            # Root redirects to /dashboard/
+            resp = client.get("/", follow_redirects=False)
+            self.assertEqual(resp.status_code, 307)
+            self.assertEqual(resp.headers["location"], "/dashboard/")
 
-    def test_compact_spoken_date_time_and_party(self):
-        request = parse_reservation("明天晚上六點八個人guest@example.com", today=self.now.date())
-        self.assertEqual(request.start, datetime(2026, 11, 28, 18, tzinfo=TAIPEI_TIME))
-        self.assertEqual((request.people, request.contact), (8, "guest@example.com"))
-        offer = self.book.reply("guest", "compact", "明天晚上六點八個人guest@example.com", now=self.now)
-        self.assertIsInstance(offer, SplitOffer)
-        self.assertIn("2026-11-28 18:00 的 8 位訂位", offer.text)
-        self.assertIn((4, 4), offer.options)
+            # Dashboard page & local open API work out of the box without tokens
+            self.assertEqual(client.get("/dashboard/").status_code, 200)
+            res = client.get("/dashboard/reservations?day=2026-12-24")
+            self.assertEqual(res.status_code, 200)
+            data = res.json()
+            self.assertTrue(data["can_manage"])
+            self.assertEqual(data["reservations"], [])
 
-        cases = (
-            ("後天晚上六點半，兩位，0912-345-678", 18, 30, 2),
-            ("日期：後天 時間：下午六點十五分 人數：十二位 聯絡方式：guest@example.com", 18, 15, 12),
-            ("明天18:008個人guest@example.com", 18, 0, 8),
-            ("明天 上午十一點半 三位 guest@example.com", 11, 30, 3),
-        )
-        for message, hour, minute, people in cases:
-            with self.subTest(message=message):
-                parsed = parse_reservation(message, today=self.now.date())
-                self.assertEqual((parsed.start.hour, parsed.start.minute, parsed.people), (hour, minute, people))
+            # Seed T04 via HTTP API
+            seed_resp = client.post("/dashboard/manage/seed-t04", json={})
+            self.assertEqual(seed_resp.status_code, 200)
+            self.assertEqual(len(seed_resp.json()["created"]), 5)
 
-        for message in ("明天晚上六點八個人", "明天 六點 8 guest@example.com", "明天晚上六點六十分八個人guest@example.com"):
-            with self.subTest(message=message):
-                reply = self.book.reply("guest", "invalid-compact", message, now=self.now)
-                self.assertIn("請在同一則訊息填齊", reply)
-        midnight = self.book.reply("guest", "midnight", "明天晚上十二點八個人guest@example.com", now=self.now)
-        self.assertIn("營業時間", midnight)
+            # Set simulated time via HTTP API
+            sim_resp = client.post("/dashboard/manage/sim-time", json={"datetime": "2026-12-24T17:00"})
+            self.assertEqual(sim_resp.status_code, 200)
+            self.assertEqual(len(sim_resp.json()["triggered_events"]), 5)
 
-    def test_common_conversational_formats(self):
-        cases = (
-            ("明天晚上6:30，兩位，0912-345-678", 18, 30, 2, "0912345678"),
-            ("明天晚上6點30 8位 0912345678", 18, 30, 8, "0912345678"),
-            ("我要訂位明天晚上六點八個人，電話：0912345678", 18, 0, 8, "0912345678"),
-            ("幫我訂八位 明天晚上六點 guest@example.com", 18, 0, 8, "guest@example.com"),
-            ("請幫我預約明天晚上一共八位", None, None, None, None),
-            ("明天 18:00 2 手機是 +886 912 345 678", 18, 0, 2, "+886912345678"),
-            ("明天晚上18:00共八位emailguest@example.com", 18, 0, 8, "emailguest@example.com"),
-            ("明天晚上六點八個人，Email 是 guest@example.com。", 18, 0, 8, "guest@example.com"),
-            ("我要訂位 日期：明天 時間：晚上六點 人數：八位 信箱：guest@example.com", 18, 0, 8, "guest@example.com"),
-            ("日期：明天時間：晚上六點人數：八位電話：0912345678", 18, 0, 8, "0912345678"),
-        )
-        for message, hour, minute, people, contact in cases:
-            with self.subTest(message=message):
-                if hour is None:
-                    self.assertIn("請在同一則訊息填齊", self.book.reply("guest", "incomplete", message, now=self.now))
-                    continue
-                parsed = parse_reservation(message, today=self.now.date())
-                self.assertEqual(parsed.start.date(), date(2026, 11, 28))
-                self.assertEqual((parsed.start.hour, parsed.start.minute, parsed.people, parsed.contact),
-                                 (hour, minute, people, contact))
+            # Reset via HTTP API
+            reset_resp = client.post("/dashboard/manage/reset", json={})
+            self.assertEqual(reset_resp.status_code, 200)
+            self.assertEqual(client.get("/dashboard/reservations?day=2026-12-24").json()["reservations"], [])
 
-    def test_conversational_dates_and_unclear_requests(self):
-        cases = (
-            ("下禮拜一晚上六點兩位guest@example.com", date(2026, 11, 30)),
-            ("這週日中午十二點四位0912345678", date(2026, 11, 29)),
-            ("11月30日中午十二點四位0912345678", date(2026, 11, 30)),
-            ("十一月二十八號 18:00 兩位 guest@example.com", date(2026, 11, 28)),
-            ("2026/11/28晚上六點兩位guest@example.com", date(2026, 11, 28)),
-            ("大後天晚上六點兩位guest@example.com", date(2026, 11, 30)),
-        )
-        for message, expected in cases:
-            with self.subTest(message=message):
-                self.assertEqual(parse_reservation(message, today=self.now.date()).start.date(), expected)
-
-        examples = (
-            ("明天六點兩位guest@example.com", "24 小時制"),
-            ("明天晚上六點兩位", "還缺少聯絡方式"),
-            ("明天上午18:00兩位guest@example.com", "確認時間"),
-            ("週末晚上六點兩位guest@example.com", "訂位資料不完整"),
-        )
-        for message, expected in examples:
-            with self.subTest(message=message):
-                reply = self.book.reply("guest", "ambiguous", message, now=self.now)
-                self.assertIn(expected, reply)
-                self.assertIn("請在同一則訊息填齊", reply)
-        with closing(sqlite3.connect(self.path)) as database:
-            self.assertEqual(database.execute("SELECT COUNT(*) FROM reservations").fetchone()[0], 0)
-            self.assertEqual(database.execute("SELECT COUNT(*) FROM pending_splits").fetchone()[0], 0)
-
-    def test_concurrent_requests_cannot_overbook_four_person_tables(self):
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            replies = list(pool.map(lambda i: self.reserve(f"large-{i}", "11:30", 4), range(8)))
-        self.assertEqual(sum("訂位成功" in reply for reply in replies), 6)
-        self.assertEqual(sum("桌位已滿" in reply for reply in replies), 2)
-
-        for i in range(6):
-            self.assertIn("訂位成功", self.reserve(f"small-{i}", "11:30", 2))
-        self.assertIn("桌位已滿", self.reserve("overlapping", "12:59", 2))
-        self.assertIn("訂位成功", self.reserve("next-seating", "13:00", 4))
-
-    def test_small_parties_use_two_person_tables_first_and_retries_are_idempotent(self):
-        first = self.reserve("first", "11:30", 2)
-        self.book = ReservationBook(self.path)
-        replay = self.reserve("first", "11:30", 2)
-        self.assertEqual(first.splitlines()[1], replay.splitlines()[1])
-        self.assertIn("這筆訂位已成立", replay)
-        manual_repeat = self.book.reply("first", "different-event", "2026-11-28 11:30 2 0912-345-678", now=self.now)
-        self.assertIn(first.splitlines()[1], manual_repeat)
-
-        for i in range(1, 12):
-            self.assertIn("訂位成功", self.reserve(f"small-{i}", "11:30", 2))
-        self.assertIn("桌位已滿", self.reserve("no-table", "11:30", 2))
-        with closing(sqlite3.connect(self.path)) as database:
-            assigned = database.execute("SELECT table_id FROM reservation_tables ORDER BY reservation_id").fetchall()
-        self.assertEqual(assigned, [(table,) for table in range(1, 13)])
-
-    def test_group_is_booked_only_after_customer_chooses(self):
-        offer = self.reserve("group", "18:00", 8)
-        self.assertIsInstance(offer, SplitOffer)
-        self.assertIn((4, 4), offer.options)
-        self.assertIn((2, 2, 4), offer.options)
-        self.assertLessEqual(len(offer.options), 13)
-        with closing(sqlite3.connect(self.path)) as database:
-            self.assertEqual(database.execute("SELECT COUNT(*) FROM reservations").fetchone()[0], 0)
-
-        self.book = ReservationBook(self.path)
-        wrong_customer = self.book.choose_split("other", offer.offer_id, (2, 2, 4), now=self.now)
-        self.assertIn("已失效", wrong_customer)
-        wrong_choice = self.book.choose_split("group", offer.offer_id, (4, 3), now=self.now)
-        self.assertIn("請點選", wrong_choice)
-        confirmation = self.book.choose_split("group", offer.offer_id, (2, 2, 4), now=self.now)
-        self.assertIn("拆桌 2＋2＋4", confirmation)
-        repeat = self.book.choose_split("group", offer.offer_id, (4, 4), now=self.now)
-        self.assertIn("拆桌 2＋2＋4", repeat)
-        self.assertEqual(confirmation.splitlines()[1], repeat.splitlines()[1])
-        self.assertEqual(confirmation.splitlines()[1], self.reserve("group", "18:00", 8).splitlines()[1])
-        with closing(sqlite3.connect(self.path)) as database:
-            rows = database.execute("SELECT table_id, people FROM reservation_tables ORDER BY table_id").fetchall()
-            self.assertEqual(rows, [(1, 2), (2, 2), (7, 4)])
-
-    def test_capacity_is_rechecked_after_offers(self):
-        offers = [self.reserve(f"group-{i}", "18:00", 8) for i in range(4)]
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            outcomes = list(pool.map(
-                lambda i: self.book.choose_split(f"group-{i}", offers[i].offer_id, (4, 4), now=self.now), range(4),
-            ))
-        self.assertEqual(sum(isinstance(result, str) and "訂位成功" in result for result in outcomes), 3)
-        remaining = [result for result in outcomes if isinstance(result, SplitOffer)]
-        self.assertEqual(len(remaining), 1)
-        self.assertNotIn((4, 4), remaining[0].options)
-        self.assertIn((2, 2, 2, 2), remaining[0].options)
-        with closing(sqlite3.connect(self.path)) as database:
-            self.assertEqual(database.execute("SELECT COUNT(*) FROM reservation_tables").fetchone()[0], 6)
-
-    def test_expired_choices_cannot_book(self):
-        offer = self.reserve("group", "18:00", 8)
-        result = self.book.choose_split("group", offer.offer_id, (4, 4), now=self.now + timedelta(minutes=10))
-        self.assertIn("已失效", result)
-        with closing(sqlite3.connect(self.path)) as database:
-            self.assertEqual(database.execute("SELECT COUNT(*) FROM reservations").fetchone()[0], 0)
-
-    def test_migration_preserves_single_table_reservations(self):
-        self.path.unlink()
-        with closing(sqlite3.connect(self.path)) as database:
-            database.executescript("""
-                CREATE TABLE reservations (
-                    id INTEGER PRIMARY KEY, event_id TEXT, customer_id TEXT, starts_at TEXT,
-                    ends_at TEXT, people INTEGER, contact TEXT, table_id INTEGER
-                );
-                CREATE INDEX reservations_start_idx ON reservations (starts_at);
-                INSERT INTO reservations VALUES (42, 'old-event', 'old-customer', '2026-11-28T18:00+08:00',
-                    '2026-11-28T19:30+08:00', 4, 'guest@example.com', 7);
-            """)
-        self.book = ReservationBook(self.path)
-        old_booking = self.book.reply("old-customer", "old-event", "2026-11-28 18:00 4 guest@example.com", now=self.now)
-        self.assertIn("B000042", old_booking)
-        new_booking = self.reserve("new", "18:00", 4)
-        self.assertIn("B000043", new_booking)
-        with closing(sqlite3.connect(self.path)) as database:
-            rows = database.execute("SELECT reservation_id, table_id FROM reservation_tables ORDER BY reservation_id").fetchall()
-            self.assertEqual(rows, [(42, 7), (43, 8)])
-
-    def test_dashboard_lists_only_confirmed_reservations_for_selected_day(self):
-        self.reserve("lunch", "12:00", 2)
-        offer = self.reserve("dinner", "18:00", 8)
-        self.book.choose_split("dinner", offer.offer_id, (2, 2, 4), now=self.now)
-        self.reserve("pending", "17:30", 5)
-        self.reserve("following-day", "12:00", 4, day="2026-11-29")
-
-        records = self.book.reservations_for_day(date(2026, 11, 28))
-        self.assertEqual([(row["period"], row["people"], row["groups"]) for row in records],
-                         [("lunch", 2, [2]), ("dinner", 8, [2, 2, 4])])
-        self.assertEqual((records[0]["start"], records[0]["end"]), ("12:00", "13:30"))
-        self.assertEqual(records[1]["reference"], "B000002")
-        self.assertNotIn("customer_id", records[0])
-        self.assertNotIn("contact", records[0])
-
-    def test_cancel_checks_line_owner_and_releases_tables(self):
-        for i in range(6):
-            self.assertIn("訂位成功", self.reserve(f"filled-{i}", "18:00", 4))
-        self.assertIn("找不到", self.book.reply("different", "wrong-cancel", "取消 B000001", now=self.now))
-        self.assertIn("桌位已滿", self.reserve("full", "18:00", 4))
-        result = self.book.reply("filled-0", "cancel-event", "取消 B000001", now=self.now)
-        self.assertIn("桌位已釋放", result)
-        self.assertIn("已取消", self.reserve("filled-0", "18:00", 4))
-        new_booking = self.book.reply("filled-0", "new-event", "2026-11-28 18:00 4 0912345678", now=self.now)
-        self.assertIn("B000007", new_booking)
-        self.assertEqual(len(self.book.reservations_for_day(date(2026, 11, 28))), 6)
-
-    def test_reschedule_preserves_original_on_conflict_and_same_reference_on_success(self):
-        self.reserve("move-owner", "18:00", 4)
-        for i in range(6):
-            self.reserve(f"full-next-{i}", "18:00", 4, day="2026-11-29")
-        command = "改期 B000001 後天晚上六點"
-        self.assertIn("找不到", self.book.reply("different", "wrong-move", command, now=self.now))
-        self.assertIn("原訂位仍保留", self.book.reply("move-owner", "conflict", command, now=self.now))
-        self.assertEqual(self.book.reservations_for_day(date(2026, 11, 28))[0]["reference"], "B000001")
-        self.assertIn("桌位已釋放", self.book.cancel("B000002", now=self.now))
-        result = self.book.reply("move-owner", "first-move", command, now=self.now)
-        self.assertIn("改期成功", result)
-        self.assertIn("B000001", result)
-        self.assertEqual(self.book.reservations_for_day(date(2026, 11, 28)), [])
-        self.assertIn("改期成功", self.book.reschedule("B000001", "大後天", "18:00", "second-move", now=self.now))
-        self.book = ReservationBook(self.path)
-        stale = self.book.reply("move-owner", "first-move", command, now=self.now)
-        self.assertIn("2026-11-30", stale)
-        self.assertEqual(self.book.reservations_for_day(date(2026, 11, 30))[0]["reference"], "B000001")
-
-    def test_manual_booking_and_physical_table_size_breakdown(self):
-        day = date(2026, 11, 28)
-        for i in range(6):
-            self.reserve(f"small-{i}", "18:00", 2)
-        manual = self.book.add_manual("staff-1", day, "18:00", 2, "", now=self.now)
-        self.assertIn("訂位成功", manual)
-        self.assertIn("這筆訂位已成立", self.book.add_manual("staff-1", day, "18:00", 2, "", now=self.now))
-        booking = self.book.reservations_for_day(day)[-1]
-        self.assertEqual(booking["tables"], [{"size": 4, "people": 2}])
-        self.assertNotIn("contact", booking)
-        offer = self.book.add_manual("staff-2", day, "11:30", 8, "", now=self.now)
-        self.assertIsInstance(offer, SplitOffer)
-        result = self.book.choose_split("manual:staff-2", offer.offer_id, (2, 2, 4), now=self.now)
-        self.assertIn("訂位成功", result)
-        self.assertEqual(self.book.reservations_for_day(day)[0]["tables"],
-                         [{"size": 2, "people": 2}, {"size": 2, "people": 2}, {"size": 4, "people": 4}])
-
-    def test_migration_preserves_previous_reservation_and_split_offer(self):
-        self.path.unlink()
-        with closing(sqlite3.connect(self.path)) as database:
-            database.executescript("""
-                PRAGMA foreign_keys=ON;
-                CREATE TABLE reservations (
-                    id INTEGER PRIMARY KEY, event_id TEXT UNIQUE, customer_id TEXT, starts_at TEXT,
-                    ends_at TEXT, people INTEGER, contact TEXT, offer_id TEXT UNIQUE,
-                    UNIQUE (customer_id, starts_at, people, contact)
-                );
-                CREATE INDEX reservations_start_idx ON reservations (starts_at);
-                CREATE TABLE reservation_tables (reservation_id INTEGER REFERENCES reservations(id), table_id INTEGER, people INTEGER);
-                INSERT INTO reservations VALUES (72, 'old-event', 'old-customer', '2026-11-28T18:00+08:00',
-                    '2026-11-28T19:30+08:00', 8, 'guest@example.com', 'old-offer');
-                INSERT INTO reservation_tables VALUES (72, 7, 4), (72, 8, 4);
-            """)
-        self.book = ReservationBook(self.path)
-        kept = self.book.choose_split("old-customer", "old-offer", (4, 4), now=self.now)
-        self.assertIn("B000072", kept)
-        self.assertEqual(self.book.reservations_for_day(date(2026, 11, 28))[0]["tables"],
-                         [{"size": 4, "people": 4}, {"size": 4, "people": 4}])
-        with closing(sqlite3.connect(self.path)) as database:
-            self.assertEqual(database.execute("PRAGMA foreign_key_check").fetchall(), [])
+            # Webhook signature verification
+            body = json.dumps({"events": []}).encode("utf-8")
+            bad = client.post("/webhook", content=body, headers={"x-line-signature": "bad"})
+            self.assertEqual(bad.status_code, 401)
+            sig = base64.b64encode(hmac.digest(secret.encode("utf-8"), body, "sha256")).decode("ascii")
+            good = client.post("/webhook", content=body, headers={"x-line-signature": sig})
+            self.assertEqual(good.status_code, 200)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import base64
 from collections import Counter, OrderedDict
+from contextlib import asynccontextmanager
 from datetime import date, datetime
 import hmac
 import json
@@ -17,12 +18,20 @@ from urllib.request import Request as OutgoingRequest, urlopen
 
 from dotenv import dotenv_values
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Response
+from fastapi.responses import RedirectResponse
 import uvicorn
 
 from codex_client import ask_codex, CodexError, find_codex
 from dashboard_server import mount_dashboard
 from line_booking_menu import BookingMenu, handle_booking_postback, handle_booking_text, with_booking_menu
-from reservations import booking_instructions, DEFAULT_DURATION_MINUTES, ReservationBook, SplitOffer, TAIPEI_TIME
+from reservations import (
+    booking_instructions,
+    DEFAULT_DURATION_MINUTES,
+    NotificationEvent,
+    ReservationBook,
+    SplitOffer,
+    TAIPEI_TIME,
+)
 
 
 ROOT = Path(__file__).resolve().parent
@@ -30,6 +39,8 @@ LOGGER = logging.getLogger("uvicorn.error")
 MAX_WEBHOOK_BYTES = 256 * 1024
 MAX_INPUT_CHARACTERS = 3000
 REPLY_URL = "https://api.line.me/v2/bot/message/reply"
+PUSH_URL = "https://api.line.me/v2/bot/message/push"
+TICK_INTERVAL_SECONDS = 15
 SPLIT_POSTBACK = re.compile(r"split:([0-9a-f]{32}):([1-4](?:,[1-4]){1,11})")
 
 
@@ -49,22 +60,37 @@ def _line_message_date(timestamp: object) -> date | None:
         return None
 
 
+def _clip_line_text(text: str) -> str:
+    # LINE counts text limits in UTF-16 code units (max 5000; 9000 bytes = 4500 UTF-16 units).
+    return text.encode("utf-16-le")[:9000].decode("utf-16-le", errors="ignore")
+
+
 def send_reply(access_token: str, reply_token: str, answer: str | SplitOffer | BookingMenu) -> None:
-    # LINE counts text limits in UTF-16 code units.
+    if not access_token:
+        LOGGER.warning("未設定 LINE_CHANNEL_ACCESS_TOKEN，略過 LINE 回覆。")
+        return
     text = answer.text if isinstance(answer, (SplitOffer, BookingMenu)) else answer
-    message = {"type": "text", "text": text.encode("utf-16-le")[:9000].decode("utf-16-le", errors="ignore")}
+    message: dict = {"type": "text", "text": _clip_line_text(text)}
     if isinstance(answer, SplitOffer):
         items = []
         for split in answer.options:
             label = _split_label(split)
             groups = ",".join(map(str, split))
-            items.append({"type": "action", "action": {
-                "type": "postback", "label": label, "displayText": f"選擇拆桌 {label}",
-                "data": f"split:{answer.offer_id}:{groups}",
-            }})
+            items.append(
+                {
+                    "type": "action",
+                    "action": {
+                        "type": "postback",
+                        "label": label,
+                        "displayText": f"選擇拆桌 {label}",
+                        "data": f"split:{answer.offer_id}:{groups}",
+                    },
+                }
+            )
         message["quickReply"] = {"items": items}
-    elif isinstance(answer, BookingMenu):
+    elif isinstance(answer, BookingMenu) and answer.actions:
         message["quickReply"] = {"items": [{"type": "action", "action": action} for action in answer.actions]}
+
     request = OutgoingRequest(
         REPLY_URL,
         data=json.dumps({"replyToken": reply_token, "messages": [message]}).encode("utf-8"),
@@ -80,6 +106,36 @@ def send_reply(access_token: str, reply_token: str, answer: str | SplitOffer | B
         LOGGER.warning("無法連線到 LINE 回覆 API。")
 
 
+def send_push(access_token: str, event: NotificationEvent) -> bool:
+    """Push proactive LINE notification for meal reminders (②) and waitlist holds (Bonus)."""
+    if not access_token or not event.customer_id:
+        return False
+    message: dict = {"type": "text", "text": _clip_line_text(event.message)}
+    if event.quick_replies:
+        message["quickReply"] = {
+            "items": [
+                {"type": "action", "action": {"type": "message", "label": label[:20], "text": text}}
+                for label, text in event.quick_replies
+            ]
+        }
+    request = OutgoingRequest(
+        PUSH_URL,
+        data=json.dumps({"to": event.customer_id, "messages": [message]}).encode("utf-8"),
+        headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=8):
+            LOGGER.info("已透過 LINE Push API 推播通知（%s / %s）。", event.kind, event.reference)
+            return True
+    except HTTPError as exc:
+        LOGGER.warning("LINE Push 推播失敗（%s），HTTP %d", event.reference, exc.code)
+        return False
+    except (URLError, OSError):
+        LOGGER.warning("無法連線到 LINE Push API。")
+        return False
+
+
 def create_app(
     secret: str,
     access_token: str,
@@ -89,14 +145,54 @@ def create_app(
     dashboard_access_key: str | None = None,
     dashboard_site_origin: str | None = None,
     dashboard_management_key: str | None = None,
+    push_enabled: bool = True,
+    enable_background_ticker: bool = True,
 ) -> FastAPI:
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    book = ReservationBook(reservation_path or (ROOT / ".runtime" / "reservations.sqlite3"), duration_minutes)
+    def _push_if_enabled(event: NotificationEvent) -> None:
+        if push_enabled and access_token:
+            send_push(access_token, event)
+
+    book = ReservationBook(
+        reservation_path or (ROOT / ".runtime" / "reservations.sqlite3"),
+        duration_minutes,
+        push_callback=_push_if_enabled,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_: FastAPI):
+        ticker_task = None
+        if enable_background_ticker:
+            async def _ticker_loop():
+                while True:
+                    await asyncio.sleep(TICK_INTERVAL_SECONDS)
+                    try:
+                        await asyncio.to_thread(book.tick)
+                    except Exception as exc:  # pragma: no cover - keep daemon resilient
+                        LOGGER.warning("背景排程檢查提醒與保留時發生錯誤：%s", type(exc).__name__)
+
+            ticker_task = asyncio.create_task(_ticker_loop())
+        try:
+            yield
+        finally:
+            if ticker_task is not None:
+                ticker_task.cancel()
+                try:
+                    await ticker_task
+                except asyncio.CancelledError:
+                    pass
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.state.book = book
     mount_dashboard(app, book, dashboard_access_key, dashboard_site_origin, dashboard_management_key)
     seen_events: OrderedDict[str, float] = OrderedDict()
 
     async def process_message(
-        customer_id: str, event_id: str, reply_token: str, kind: str, content: str, sent_on: date | None,
+        customer_id: str,
+        event_id: str,
+        reply_token: str,
+        kind: str,
+        content: str,
+        sent_on: date | None,
         selected_datetime: str | None,
     ) -> None:
         try:
@@ -108,7 +204,7 @@ def create_app(
                     answer = with_booking_menu(await asyncio.to_thread(book.choose_split, customer_id, offer_id, split))
                 else:
                     answer = await asyncio.to_thread(
-                        handle_booking_postback, book, customer_id, event_id, content, selected_datetime,
+                        handle_booking_postback, book, customer_id, event_id, content, selected_datetime
                     )
                     if answer is None:
                         return
@@ -116,7 +212,7 @@ def create_app(
                 answer = f"訂位訊息太長。\n\n{booking_instructions()}"
             else:
                 answer = await asyncio.to_thread(
-                    handle_booking_text, book, customer_id, event_id, content, sent_on=sent_on,
+                    handle_booking_text, book, customer_id, event_id, content, sent_on=sent_on
                 )
         except (sqlite3.Error, OSError) as exc:
             LOGGER.error("讀寫訂位資料庫失敗（%s）。", type(exc).__name__)
@@ -126,12 +222,22 @@ def create_app(
     async def process_batch(messages: list[tuple[str, str, str, str, str, date | None, str | None]]) -> None:
         await asyncio.gather(*(process_message(*message) for message in messages))
 
+    @app.get("/")
+    async def root_redirect():
+        return RedirectResponse(url="/dashboard/")
+
     @app.get("/health")
     async def health():
-        return {"ok": True}
+        return {
+            "ok": True,
+            "current_time": book.current_time().strftime("%Y-%m-%d %H:%M"),
+            "is_simulated_time": book.is_simulated_time,
+        }
 
     @app.post("/webhook")
     async def webhook(request: Request, background_tasks: BackgroundTasks):
+        if not secret:
+            raise HTTPException(status_code=503, detail="LINE_CHANNEL_SECRET 未設定，請檢查 .env")
         signature = request.headers.get("x-line-signature", "").encode("utf-8")
         if not signature:
             raise HTTPException(status_code=401, detail="Missing LINE signature")
@@ -197,12 +303,13 @@ def create_app(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="LINE 餐廳訂位助理")
+    parser = argparse.ArgumentParser(description="LINE 餐廳訂位助理（延伸作業版）")
     commands = parser.add_subparsers(dest="command", required=True)
     smoke = commands.add_parser("ask", help="在本機測試 Codex 回覆")
     smoke.add_argument("message")
-    serve = commands.add_parser("serve", help="啟動 LINE webhook")
+    serve = commands.add_parser("serve", help="啟動 LINE webhook 與訂位網頁看板")
     serve.add_argument("--port", type=int, default=8000)
+    serve.add_argument("--host", default="127.0.0.1")
     args = parser.parse_args()
 
     settings = {**dotenv_values(ROOT / ".env", encoding="utf-8-sig", interpolate=False), **os.environ}
@@ -216,22 +323,39 @@ def main() -> int:
             print(exc, file=sys.stderr)
             return 1
 
-    secret = settings.get("LINE_CHANNEL_SECRET") or ""
-    access_token = settings.get("LINE_CHANNEL_ACCESS_TOKEN") or ""
+    secret = (settings.get("LINE_CHANNEL_SECRET") or "").strip()
+    access_token = (settings.get("LINE_CHANNEL_ACCESS_TOKEN") or "").strip()
+    push_enabled = (settings.get("LINE_PUSH_ENABLED") or "true").strip().lower() not in ("0", "false", "no")
+
     if not secret or not access_token:
-        parser.error("請依 README 填寫 .env 的 LINE_CHANNEL_SECRET 和 LINE_CHANNEL_ACCESS_TOKEN。")
+        print(
+            "[提醒] .env 尚未填寫 LINE_CHANNEL_SECRET / LINE_CHANNEL_ACCESS_TOKEN。\n"
+            "       本機網頁看板仍可開啟，但 LINE Webhook 與推播需填妥 .env 後重啟服務。",
+            file=sys.stderr,
+        )
     try:
         duration = int(settings.get("RESERVATION_DURATION_MINUTES") or DEFAULT_DURATION_MINUTES)
         if not 1 <= duration <= 180:
             raise ValueError
     except ValueError:
         parser.error("RESERVATION_DURATION_MINUTES 請填 1 到 180 之間的整數。")
+
+    print(f"訂位網頁看板：http://{args.host}:{args.port}/dashboard/")
+    print(f"健康檢查端點：http://{args.host}:{args.port}/health")
+    print(f"LINE Webhook：請將公開 HTTPS 網址加上 /webhook（例如 https://<ngrok>/webhook）")
+
     uvicorn.run(
-        create_app(secret, access_token, duration_minutes=duration,
-                   dashboard_access_key=settings.get("DASHBOARD_ACCESS_TOKEN"),
-                   dashboard_site_origin=settings.get("DASHBOARD_SITE_ORIGIN"),
-                   dashboard_management_key=settings.get("DASHBOARD_MANAGEMENT_TOKEN")),
-        host="127.0.0.1", port=args.port,
+        create_app(
+            secret,
+            access_token,
+            duration_minutes=duration,
+            dashboard_access_key=settings.get("DASHBOARD_ACCESS_TOKEN") or None,
+            dashboard_site_origin=settings.get("DASHBOARD_SITE_ORIGIN") or None,
+            dashboard_management_key=settings.get("DASHBOARD_MANAGEMENT_TOKEN") or None,
+            push_enabled=push_enabled,
+        ),
+        host=args.host,
+        port=args.port,
     )
     return 0
 

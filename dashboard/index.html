@@ -5,98 +5,181 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <meta name="dashboard-api" content="reservations">
-  <title>餐廳營運後台</title>
+  <title>LINE 餐廳訂位延伸系統 · 營運後台</title>
   <link rel="stylesheet" href="assets/style.css">
   <script defer src="assets/dashboard.js"></script>
 </head>
 <body>
   <header class="topbar">
     <div class="topbar-inner">
-      <span class="brand-mark" aria-hidden="true"></span>
-      <span>餐廳營運後台</span>
+      <div class="brand-group">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span>LINE 餐廳訂位延伸系統 · 營運後台</span>
+      </div>
+      <div id="clock-badge" class="clock-badge" role="status">系統時間載入中…</div>
     </div>
   </header>
 
   <main class="shell">
     <p id="access-note" class="access-note" role="status" hidden>請使用店家專屬檢視或管理連結開啟後台。</p>
+
     <div class="heading">
       <div>
-        <h1>訂位總覽</h1>
+        <h1>訂位、桌位與候補總覽</h1>
         <p id="date-caption" class="muted"></p>
       </div>
       <div class="date-controls" aria-label="切換營業日期">
         <button id="previous" type="button">前一天</button>
         <input id="day" type="date" aria-label="營業日期">
         <button id="next" type="button">後一天</button>
+        <button id="jump-1224" type="button" class="button-pill">12/24（測試日）</button>
+        <button id="jump-1225" type="button" class="button-pill">12/25</button>
         <button id="today" type="button" class="button-quiet">今天</button>
       </div>
     </div>
 
+    <section id="sim-panel" class="panel sim-panel" aria-labelledby="sim-title" hidden>
+      <div class="sim-header">
+        <div>
+          <h2 id="sim-title">模擬時間與測試控制（② 用餐提醒堆積 · 加分候補時限）</h2>
+          <p id="sim-current-detail" class="muted">目前時間：載入中…</p>
+        </div>
+        <div class="sim-quick-tools">
+          <button id="btn-seed-t04" type="button" class="button-secondary">後台補登 T04（P03～P07）</button>
+          <button id="btn-reset-all" type="button" class="cancel-action">清空所有測試資料</button>
+        </div>
+      </div>
+      <div class="sim-controls">
+        <div class="sim-presets" aria-label="測試腳本快捷時間">
+          <button type="button" class="preset-time" data-time="2026-12-24T11:00">T16：12/24 11:00</button>
+          <button type="button" class="preset-time" data-time="2026-12-24T17:00">T17：12/24 17:00</button>
+          <button type="button" class="preset-time" data-time="2026-12-24T17:30">T18：12/24 17:30</button>
+          <button type="button" class="preset-time" data-time="2026-12-24T17:41">B2：12/24 17:41</button>
+        </div>
+        <form id="sim-time-form" class="sim-form">
+          <input id="sim-datetime" type="datetime-local" aria-label="自訂模擬時間">
+          <button type="submit" class="primary-action">套用模擬時間</button>
+          <button id="btn-reset-time" type="button">恢復真實時間</button>
+        </form>
+      </div>
+      <p id="sim-status" class="management-status muted" role="status" hidden></p>
+    </section>
+
     <section class="metrics" aria-label="當日訂位統計">
       <article class="metric metric-total">
-        <span>已訂位人數</span>
+        <span>當日訂位總計</span>
         <div><strong id="total-guests">—</strong><small>位</small></div>
-        <p><span id="total-bookings">—</span> 筆訂位</p>
+        <p><span id="total-bookings">—</span> 筆成立 · 候補 <span id="total-waitlists">0</span> · 保留 <span id="total-holds">0</span></p>
         <ul id="total-table-breakdown" class="table-breakdown"></ul>
       </article>
       <article class="metric">
-        <span>午餐訂位</span>
+        <span>午餐訂位（11:30–14:30）</span>
         <div><strong id="lunch-guests">—</strong><small>位</small></div>
-        <p>11:30–14:30 · <span id="lunch-bookings">—</span> 筆</p>
+        <p><span id="lunch-bookings">—</span> 筆成立</p>
         <ul id="lunch-table-breakdown" class="table-breakdown"></ul>
       </article>
       <article class="metric">
-        <span>晚餐訂位</span>
+        <span>晚餐訂位（17:00–20:00）</span>
         <div><strong id="dinner-guests">—</strong><small>位</small></div>
-        <p>17:00–20:00 · <span id="dinner-bookings">—</span> 筆</p>
+        <p><span id="dinner-bookings">—</span> 筆成立</p>
         <ul id="dinner-table-breakdown" class="table-breakdown"></ul>
       </article>
     </section>
 
-    <section class="panel prep" aria-labelledby="prep-title">
-      <div class="prep-settings">
-        <h2 id="prep-title">備餐估算</h2>
-        <p class="muted">依已訂位人數估算，各餐期份數無條件進位。</p>
-        <div class="prep-inputs">
-          <label for="portions">每人份數<input id="portions" type="number" value="1" min="0" max="20" step="0.1" inputmode="decimal"></label>
-          <label for="buffer">備量比例（%）<input id="buffer" type="number" value="10" min="0" max="100" step="1" inputmode="numeric"></label>
+    <section class="panel slots-panel" aria-labelledby="slots-title">
+      <div class="panel-heading">
+        <div>
+          <h2 id="slots-title">各時段桌位使用情形（2 人桌 6 張 · 4 人桌 6 張）</h2>
+          <p class="muted">含已成立訂位與候補 10 分鐘保留桌位；保留期間其他人無法訂位。</p>
         </div>
-        <p id="estimate-error" class="notice" role="status" hidden>請填入每人 0–20 份和 0–100% 的備量。</p>
+        <button id="refresh" type="button">重新整理</button>
       </div>
-      <dl class="estimates">
-        <div><dt>午餐</dt><dd><strong id="lunch-portions">—</strong> 份</dd></div>
-        <div><dt>晚餐</dt><dd><strong id="dinner-portions">—</strong> 份</dd></div>
-        <div class="estimates-total"><dt>全日合計</dt><dd><strong id="total-portions">—</strong> 份</dd></div>
-      </dl>
+      <div id="slot-cards" class="slot-cards"></div>
+      <p id="slots-empty" class="empty" hidden>這天各時段目前皆為空桌（2 人桌 0/6、4 人桌 0/6）。</p>
+    </section>
+
+    <section class="two-col">
+      <article class="panel waitlist-panel" aria-labelledby="holds-title">
+        <div class="panel-heading">
+          <div>
+            <h2 id="holds-title">加分功能：候補保留中（10 分鐘時限）</h2>
+            <p class="muted">由最小堆積追蹤最早到期時間，逾時自動通知並換下一位或釋出桌位。</p>
+          </div>
+        </div>
+        <div id="holds-list" class="card-list"></div>
+        <p id="holds-empty" class="empty" hidden>這天目前沒有保留中的桌位。</p>
+      </article>
+
+      <article class="panel waitlist-panel" aria-labelledby="waitlist-title">
+        <div class="panel-heading">
+          <div>
+            <h2 id="waitlist-title">① 候補名單（佇列 Queue）</h2>
+            <p class="muted">每個時段分成 2 人桌佇列與 4 人桌佇列，依先後順序遞補。</p>
+          </div>
+        </div>
+        <div id="waitlist-list" class="card-list"></div>
+        <p id="waitlist-empty" class="empty" hidden>這天目前沒有候補名單（佇列為空）。</p>
+      </article>
+    </section>
+
+    <section class="panel reservations" aria-labelledby="reservations-title">
+      <div class="panel-heading">
+        <div>
+          <h2 id="reservations-title">訂位明細（③ 雜湊表索引）</h2>
+          <p id="status" class="muted" role="status">載入中…</p>
+        </div>
+      </div>
+      <div class="table-scroll" id="table-container" hidden>
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">時間</th>
+              <th scope="col">訂位編號</th>
+              <th scope="col">姓名</th>
+              <th scope="col">電話</th>
+              <th scope="col">人數</th>
+              <th scope="col">桌位</th>
+              <th scope="col">② 用餐提醒</th>
+              <th id="manage-column" scope="col" hidden>訂位操作</th>
+            </tr>
+          </thead>
+          <tbody id="reservation-rows"></tbody>
+        </table>
+      </div>
+      <p id="empty" class="empty" hidden>這天目前沒有已成立的訂位。</p>
+    </section>
+
+    <section class="panel notifications-panel" aria-labelledby="notifications-title">
+      <div class="panel-heading">
+        <div>
+          <h2 id="notifications-title">通知與提醒紀錄（LINE 推播 ＆ 後台紀錄）</h2>
+          <p class="muted">所有用餐提醒、候補保留通知與逾時通知均記錄於此（包含後台補登訂位）。</p>
+        </div>
+      </div>
+      <div id="notification-list" class="notif-list"></div>
+      <p id="notifications-empty" class="empty" hidden>目前尚未發出任何提醒或候補通知。</p>
     </section>
 
     <section id="management-panel" class="panel management" aria-labelledby="management-title" hidden>
-      <h2 id="management-title">電話或現場訂位補登</h2>
+      <h2 id="management-title">後台手動補登訂位</h2>
       <form id="manual-form" class="management-form" autocomplete="off">
         <label for="manual-day">日期<input id="manual-day" type="date" required></label>
-        <label for="manual-time">入座時間<input id="manual-time" type="time" required></label>
-        <label for="manual-people">人數<input id="manual-people" type="number" min="1" max="36" step="1" required></label>
-        <label for="manual-contact">聯絡方式（選填）<input id="manual-contact" type="text" maxlength="254"></label>
+        <label for="manual-time">入座時間<input id="manual-time" type="time" value="18:00" required></label>
+        <label for="manual-people">人數<input id="manual-people" type="number" min="1" max="36" step="1" value="2" required></label>
+        <label for="manual-name">姓名（如 測試03）<input id="manual-name" type="text" maxlength="60" placeholder="測試03"></label>
+        <label for="manual-contact">電話（如 0900-000-003）<input id="manual-contact" type="text" maxlength="254" placeholder="0900-000-003"></label>
         <button type="submit" class="primary-action">補登訂位</button>
       </form>
       <div id="manual-splits" class="split-actions" hidden></div>
       <p id="management-status" class="management-status muted" role="status" hidden></p>
     </section>
 
-    <section class="panel reservations" aria-labelledby="reservations-title">
-      <div class="panel-heading">
-        <div><h2 id="reservations-title">訂位明細</h2><p id="status" class="muted" role="status">載入中…</p></div>
-        <button id="refresh" type="button">重新整理</button>
-      </div>
-      <div class="table-scroll" id="table-container" hidden>
-        <table>
-          <thead><tr><th scope="col">時間</th><th scope="col">餐期</th><th scope="col">訂位編號</th><th scope="col">總人數</th><th scope="col">雙人桌</th><th scope="col">四人桌</th><th id="manage-column" scope="col" hidden>訂位操作</th></tr></thead>
-          <tbody id="reservation-rows"></tbody>
-        </table>
-      </div>
-      <p id="empty" class="empty" hidden>這天目前沒有已成立的訂位。</p>
+    <section class="panel ds-bar" aria-label="記憶體資料結構即時統計">
+      <h2>記憶體資料結構狀態</h2>
+      <div id="ds-stats" class="ds-grid"></div>
     </section>
   </main>
+
   <dialog id="move-dialog" aria-labelledby="move-title">
     <h2 id="move-title">訂位改期</h2>
     <form id="move-form" class="management-form">
